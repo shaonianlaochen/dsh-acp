@@ -1,8 +1,10 @@
 #!/usr/bin/env sh
-# Dedicated stdio-only ACP launcher for T3 Code integration.
+# Production stdio-only ACP launcher for T3 Code integration.
+# - Hardcodes trusted binary, isolated DEV_HOME, T3 patch, allowed roots, and Node path
+#   (zero environment-variable override of security boundaries).
 # - Rejects extra CLI args (never permits serve, --patch, --profile, etc.).
-# - Fails fast if the pre-installed acp profile is missing (no 300s runtime bootstrap).
-# - Uses strict env -i whitelist so parent process secrets never leak into dsh.
+# - Validates pre-installed profile, plugin link, built entry, and dev.env (regular 0600 file).
+# - Uses strict env -i whitelist; never inherits parent credentials or proxy credentials.
 set -eu
 
 if [ "$#" -gt 0 ]; then
@@ -14,10 +16,13 @@ SELF_PATH="$(readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")"
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$SELF_PATH")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 
-DSH_BIN="${DSH_T3_BIN:-/home/t3/.local/dsh-dev/node_modules/.bin/dsh}"
-DEV_HOME="${DSH_T3_DEV_HOME:-/home/t3/.t3/agents/.dsh-dev}"
-T3_PATCH="${DSH_T3_PATCH:-$REPO_ROOT/profiles/t3.patch.yml}"
-ALLOWED_ROOTS="${DSH_T3_ALLOWED_ROOTS:-/workspace}"
+# Hardcoded trusted paths (cannot be overridden by caller env)
+DSH_BIN="/home/t3/.local/dsh-dev/node_modules/.bin/dsh"
+DEV_HOME="/home/t3/.t3/agents/.dsh-dev"
+T3_PATCH="$REPO_ROOT/profiles/t3.patch.yml"
+ALLOWED_ROOTS="/workspace"
+NODE_DIR="/usr/local/lib/t3-node-runtime"
+SAFE_PATH="${NODE_DIR}:/usr/local/bin:/usr/bin:/bin"
 
 if [ ! -x "$DSH_BIN" ]; then
   printf '%s\n' "dsh-acp-t3: dsh binary not found or not executable: $DSH_BIN" >&2
@@ -25,7 +30,12 @@ if [ ! -x "$DSH_BIN" ]; then
 fi
 
 if [ ! -f "$DEV_HOME/profiles/acp/package.json" ]; then
-  printf '%s\n' "dsh-acp-t3: pre-installed acp profile missing under $DEV_HOME (run offline setup first)" >&2
+  printf '%s\n' "dsh-acp-t3: pre-installed acp profile missing under $DEV_HOME" >&2
+  exit 1
+fi
+
+if [ ! -f "$REPO_ROOT/lib/index.js" ]; then
+  printf '%s\n' "dsh-acp-t3: built plugin entry missing: $REPO_ROOT/lib/index.js" >&2
   exit 1
 fi
 
@@ -34,33 +44,73 @@ if [ ! -f "$T3_PATCH" ]; then
   exit 1
 fi
 
-# Build minimal PATH containing Node runtime and standard utilities
-NODE_DIR="$(dirname -- "$(command -v node)")"
-SAFE_PATH="${NODE_DIR}:/usr/local/bin:/usr/bin:/bin"
+# Pass only credential-free proxy URLs if present (reject any user:pass@ in proxy URL)
+sanitize_proxy() {
+  case "$1" in
+    *"@"*) printf '' ;;
+    http://*|https://*) printf '%s' "$1" ;;
+    *) printf '' ;;
+  esac
+}
+SAFE_HTTP_PROXY="$(sanitize_proxy "${HTTP_PROXY:-${http_proxy:-}}")"
+SAFE_HTTPS_PROXY="$(sanitize_proxy "${HTTPS_PROXY:-${https_proxy:-}}")"
+SAFE_NO_PROXY="${NO_PROXY:-${no_proxy:-}}"
 
-# Optional dev-only model credentials stored strictly inside DEV_HOME/dev.env (0600)
+# Optional dev-only DEEPSEEK_API_KEY from DEV_HOME/dev.env:
+# must be a regular non-symlink file owned by current uid with mode 600 and a single clean line.
+DEV_ENV_FILE="$DEV_HOME/dev.env"
 DEV_DEEPSEEK_KEY=""
-if [ -f "$DEV_HOME/dev.env" ]; then
-  # Read only DEEPSEEK_API_KEY without executing arbitrary shell code
-  DEV_DEEPSEEK_KEY="$(sed -n 's/^DEEPSEEK_API_KEY=//p' "$DEV_HOME/dev.env" | head -n 1)"
+if [ -e "$DEV_ENV_FILE" ] || [ -L "$DEV_ENV_FILE" ]; then
+  if [ -L "$DEV_ENV_FILE" ] || [ ! -f "$DEV_ENV_FILE" ]; then
+    printf '%s\n' "dsh-acp-t3: $DEV_ENV_FILE must be a regular non-symlink file" >&2
+    exit 1
+  fi
+  FILE_MODE="$(stat -c '%a' "$DEV_ENV_FILE")"
+  FILE_UID="$(stat -c '%u' "$DEV_ENV_FILE")"
+  CURR_UID="$(id -u)"
+  if [ "$FILE_MODE" != "600" ] || [ "$FILE_UID" != "$CURR_UID" ]; then
+    printf '%s\n' "dsh-acp-t3: $DEV_ENV_FILE must be owned by uid $CURR_UID with mode 600" >&2
+    exit 1
+  fi
+  MATCH_COUNT="$(grep -c '^DEEPSEEK_API_KEY=' "$DEV_ENV_FILE" || true)"
+  if [ "$MATCH_COUNT" -gt 1 ]; then
+    printf '%s\n' "dsh-acp-t3: duplicate DEEPSEEK_API_KEY entries in $DEV_ENV_FILE" >&2
+    exit 1
+  fi
+  if [ "$MATCH_COUNT" -eq 1 ]; then
+    DEV_DEEPSEEK_KEY="$(sed -n 's/^DEEPSEEK_API_KEY=//p' "$DEV_ENV_FILE")"
+    case "$DEV_DEEPSEEK_KEY" in
+      *\"*|*\'*|*[[:space:]]*)
+        printf '%s\n' "dsh-acp-t3: DEEPSEEK_API_KEY in $DEV_ENV_FILE must be single-line and unquoted" >&2
+        exit 1
+        ;;
+    esac
+  fi
 fi
 
-exec env -i \
+set -- \
   PATH="$SAFE_PATH" \
   HOME="$DEV_HOME" \
   DSH_HOME="$DEV_HOME" \
   XDG_CONFIG_HOME="$DEV_HOME/.config" \
   XDG_CACHE_HOME="$DEV_HOME/.cache" \
   XDG_DATA_HOME="$DEV_HOME/.local/share" \
-  LANG="${LANG:-C.UTF-8}" \
-  LC_ALL="${LC_ALL:-C.UTF-8}" \
-  TERM="${TERM:-dumb}" \
-  HTTP_PROXY="${HTTP_PROXY:-}" \
-  HTTPS_PROXY="${HTTPS_PROXY:-}" \
-  NO_PROXY="${NO_PROXY:-}" \
-  http_proxy="${http_proxy:-}" \
-  https_proxy="${https_proxy:-}" \
-  no_proxy="${no_proxy:-}" \
-  DSH_T3_ALLOWED_ROOTS="$ALLOWED_ROOTS" \
-  ${DEV_DEEPSEEK_KEY:+DEEPSEEK_API_KEY="$DEV_DEEPSEEK_KEY"} \
-  "$DSH_BIN" --profile acp --patch "$T3_PATCH"
+  LANG="C.UTF-8" \
+  LC_ALL="C.UTF-8" \
+  TERM="dumb" \
+  DSH_T3_ALLOWED_ROOTS="$ALLOWED_ROOTS"
+
+if [ -n "$SAFE_HTTP_PROXY" ]; then
+  set -- "$@" HTTP_PROXY="$SAFE_HTTP_PROXY" http_proxy="$SAFE_HTTP_PROXY"
+fi
+if [ -n "$SAFE_HTTPS_PROXY" ]; then
+  set -- "$@" HTTPS_PROXY="$SAFE_HTTPS_PROXY" https_proxy="$SAFE_HTTPS_PROXY"
+fi
+if [ -n "$SAFE_NO_PROXY" ]; then
+  set -- "$@" NO_PROXY="$SAFE_NO_PROXY" no_proxy="$SAFE_NO_PROXY"
+fi
+if [ -n "$DEV_DEEPSEEK_KEY" ]; then
+  set -- "$@" DEEPSEEK_API_KEY="$DEV_DEEPSEEK_KEY"
+fi
+
+exec env -i "$@" "$DSH_BIN" --profile acp --patch "$T3_PATCH"

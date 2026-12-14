@@ -32,7 +32,7 @@ import {
   buildReasoningOption,
   type ProviderCatalog,
 } from './config-options.js'
-import { assertCwdMatches } from './cwd-guard.js'
+import { assertCwdMatches, validateSessionCwd } from './cwd-guard.js'
 
 /** The slice of the plugin deps the entry machinery needs. */
 export interface EntryDeps {
@@ -251,34 +251,47 @@ export async function openEntry(
   deps: EntryDeps,
   sessionId: string,
   client: AgentContext | undefined,
-  options: { cwd?: string; rebind: 'always' | 'if-unbound' },
+  options: {
+    cwd?: string
+    rebind: 'always' | 'if-unbound'
+    strictCwd?: boolean
+    allowedRoots?: readonly string[]
+  },
 ): Promise<{ entry: AcpSessionEntry; outcome: OpenOutcome }> {
+  const strictCwd = options.strictCwd === true
+  const allowedRoots = options.allowedRoots ?? []
   const existing = deps.table.get(sessionId)
   if (existing !== undefined) {
-    if (options.cwd !== undefined) assertCwdMatches(existing.cwd, options.cwd)
+    if (options.cwd !== undefined) {
+      assertCwdMatches(existing.cwd, options.cwd, { requireRecordedCwd: strictCwd })
+    }
     if (options.rebind === 'always' || existing.client === undefined) existing.client = client
     return { entry: existing, outcome: 'reused' }
   }
   const live = deps.agents.get(SessionId(sessionId))
   if (live !== undefined) {
     const liveCwd = live.session.header?.cwd as string | undefined
-    if (options.cwd !== undefined) assertCwdMatches(liveCwd, options.cwd)
+    if (options.cwd !== undefined) {
+      assertCwdMatches(liveCwd, options.cwd, { requireRecordedCwd: strictCwd })
+    }
     const entry = newEntry(sessionId, options.cwd ?? '/', client)
     adoptLiveAgent(deps, entry, live)
     deps.log(`adopted live session ${sessionId} (owned elsewhere; attach only)`)
     return { entry, outcome: 'adopted' }
   }
-  await requirePersistedSession(deps, sessionId)
+  // Verify persisted session existence AND cwd boundary BEFORE calling agents.resume (zero side effects on mismatch).
+  const recordedCwd = await requirePersistedSessionCwd(deps, sessionId, strictCwd)
+  if (strictCwd) {
+    if (options.cwd === undefined) {
+      throw new RequestError(-32602, 'session resume/load requires an absolute cwd')
+    }
+    validateSessionCwd(recordedCwd, allowedRoots, { requireAllowedRoots: true })
+    assertCwdMatches(recordedCwd, options.cwd, { requireRecordedCwd: true })
+  } else if (options.cwd !== undefined && recordedCwd !== undefined) {
+    assertCwdMatches(recordedCwd, options.cwd)
+  }
   const entry = newEntry(sessionId, options.cwd ?? '/', client)
   await createOrResumeEntry(deps, entry, { kind: 'resume', resumeSessionId: sessionId })
-  if (options.cwd !== undefined) {
-    try {
-      assertCwdMatches(entry.cwd, options.cwd)
-    } catch (error) {
-      await releaseEntry(deps, entry, { cancel: false }).catch(() => undefined)
-      throw error
-    }
-  }
   return { entry, outcome: 'resumed' }
 }
 
@@ -422,6 +435,30 @@ export async function requirePersistedSession(deps: EntryDeps, sessionId: string
   if (stat === undefined) {
     throw new RequestError(-32602, `unknown session: ${sessionId} (it has no persisted artifact; use session/list)`)
   }
+}
+
+export async function requirePersistedSessionCwd(
+  deps: EntryDeps,
+  sessionId: string,
+  strictCwd: boolean,
+): Promise<string | undefined> {
+  await requirePersistedSession(deps, sessionId)
+  const query = deps.dshServices().sessionQuery
+  if (query === undefined) {
+    if (strictCwd) {
+      throw new RequestError(-32601, 'session resume/load requires sessionQuery to verify cwd boundary')
+    }
+    return undefined
+  }
+  const records = await query.listSessions()
+  const found = records.find((record) => record.header.id === sessionId)
+  if (found === undefined) {
+    if (strictCwd) {
+      throw new RequestError(-32602, `unknown session: ${sessionId}`)
+    }
+    return undefined
+  }
+  return found.header.cwd
 }
 
 // ── prompt content ─────────────────────────────────────────────────────────

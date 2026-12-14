@@ -46,7 +46,12 @@ import {
   type ReasoningInfo,
 } from './config-options.js'
 import { deletePersistedSession } from './session-delete.js'
-import { parseAllowedRoots, validateSessionCwd } from './cwd-guard.js'
+import {
+  canonicalizePathBestEffort,
+  isCwdAllowed,
+  parseAllowedRoots,
+  validateSessionCwd,
+} from './cwd-guard.js'
 import {
   advertise,
   configOptionsOf,
@@ -171,8 +176,16 @@ export function buildAcpApp(deps: AcpDeps): AgentApp {
     // this mirrors the official dsh-acp behavior: an immediate no-op success.
     .onRequest('authenticate', async () => ({}))
     .onRequest('session/new', async ({ params, client }) => {
-      const validatedCwd = validateSessionCwd(params.cwd, allowedRoots)
-      const entry = newEntry(`acp-${randomUUID()}`, validatedCwd, client)
+      let sessionCwd: string
+      if (strictStandardAcp) {
+        sessionCwd = validateSessionCwd(params.cwd, allowedRoots, { requireAllowedRoots: true })
+      } else {
+        if (typeof params.cwd !== 'string' || params.cwd.length === 0) {
+          throw new RequestError(-32602, 'session/new requires an absolute cwd')
+        }
+        sessionCwd = params.cwd
+      }
+      const entry = newEntry(`acp-${randomUUID()}`, sessionCwd, client)
       // Orchestrators may fix the answering policy at creation, before the
       // first prompt can ask anything (`_meta['dsh/permissionPolicy']`).
       const meta = (params._meta ?? {}) as Record<string, unknown>
@@ -183,7 +196,7 @@ export function buildAcpApp(deps: AcpDeps): AgentApp {
       const agentPreset = !strictStandardAcp && typeof meta['dsh/agentPreset'] === 'string' ? meta['dsh/agentPreset'] : undefined
       const { sessionId: returned } = await createOrResumeEntry(deps, entry, {
         kind: 'create',
-        cwd: validatedCwd,
+        cwd: sessionCwd,
         ...agentPreset !== undefined ? { agentPreset } : {},
       })
       advertise(deps, entry)
@@ -270,7 +283,20 @@ export function buildAcpApp(deps: AcpDeps): AgentApp {
     .onRequest('session/list', async ({ params }) => {
       const query = deps.dshServices().sessionQuery
       if (query === undefined) throw new RequestError(-32601, 'session/list unavailable: this composition provides no sessionQuery service')
-      const records = await query.listSessions()
+      const cwdFilter = typeof params.cwd === 'string'
+        ? (strictStandardAcp
+            ? validateSessionCwd(params.cwd, allowedRoots, { requireAllowedRoots: true })
+            : params.cwd)
+        : undefined
+      const allRecords = await query.listSessions()
+      const records = allRecords.filter((record) => {
+        if (strictStandardAcp && !isCwdAllowed(record.header.cwd, allowedRoots)) return false
+        if (cwdFilter === undefined) return true
+        if (strictStandardAcp) {
+          return record.header.cwd !== undefined && canonicalizePathBestEffort(record.header.cwd) === cwdFilter
+        }
+        return record.header.cwd === cwdFilter
+      })
       const titles = new Map<string, string>()
       try {
         for (const observation of await query.readTitleSnapshots(records.map((record) => record.header.id))) {
@@ -279,10 +305,8 @@ export function buildAcpApp(deps: AcpDeps): AgentApp {
           }
         }
       } catch { /* titles are best-effort */ }
-      const cwdFilter = typeof params.cwd === 'string' ? params.cwd : undefined
       return {
         sessions: records
-          .filter((record) => cwdFilter === undefined || record.header.cwd === cwdFilter)
           // Newest first: an orchestrator picks up its latest work.
           .sort((a, b) => b.header.createdAt - a.header.createdAt)
           .map((record) => ({
@@ -295,18 +319,32 @@ export function buildAcpApp(deps: AcpDeps): AgentApp {
       }
     })
     .onRequest('session/resume', async ({ params, client }) => {
-      const validatedCwd = params.cwd !== undefined ? validateSessionCwd(params.cwd, allowedRoots) : undefined
+      const validatedCwd = strictStandardAcp
+        ? validateSessionCwd(params.cwd, allowedRoots, { requireAllowedRoots: true })
+        : params.cwd
       // Reuse (take over from another connection), adopt (live elsewhere),
       // or resume (persisted only) — "switch to this session" in one call.
-      const { entry, outcome } = await openEntry(deps, params.sessionId, client, { cwd: validatedCwd, rebind: 'always' })
+      const { entry, outcome } = await openEntry(deps, params.sessionId, client, {
+        cwd: validatedCwd,
+        rebind: 'always',
+        strictCwd: strictStandardAcp,
+        allowedRoots,
+      })
       log(`session/resume ${params.sessionId}: ${outcome}`)
       advertise(deps, entry)
       entry.modeId = planIdOf(deps, entry)
       return { modes: modeStateOf(planIdOf(deps, entry)), configOptions: await configOptionsOf(deps, entry) }
     })
     .onRequest('session/load', async ({ params, client }) => {
-      const validatedCwd = params.cwd !== undefined ? validateSessionCwd(params.cwd, allowedRoots) : undefined
-      const { entry, outcome } = await openEntry(deps, params.sessionId, client, { cwd: validatedCwd, rebind: 'always' })
+      const validatedCwd = strictStandardAcp
+        ? validateSessionCwd(params.cwd, allowedRoots, { requireAllowedRoots: true })
+        : params.cwd
+      const { entry, outcome } = await openEntry(deps, params.sessionId, client, {
+        cwd: validatedCwd,
+        rebind: 'always',
+        strictCwd: strictStandardAcp,
+        allowedRoots,
+      })
       log(`session/load ${params.sessionId}: ${outcome}`)
       // Replay the surface transcript as chunks so the client can render
       // history it did not store itself.
@@ -413,6 +451,17 @@ export function buildAcpApp(deps: AcpDeps): AgentApp {
       const sessions = deps.ctx.get('sessions') as { get(id: string): unknown } | undefined
       if (sessions !== undefined && sessions.get(SessionId(sessionId)) !== undefined) {
         throw new RequestError(-32602, `session ${sessionId} is live in this process; close it before deleting`)
+      }
+      if (strictStandardAcp) {
+        const query = deps.dshServices().sessionQuery
+        if (query === undefined) {
+          throw new RequestError(-32601, 'session/delete requires sessionQuery to verify cwd boundary')
+        }
+        const records = await query.listSessions()
+        const target = records.find((record) => record.header.id === sessionId)
+        if (target === undefined || !isCwdAllowed(target.header.cwd, allowedRoots)) {
+          throw new RequestError(-32602, `session ${sessionId} not found or outside allowed workspace roots`)
+        }
       }
       const persistence = deps.dshServices().sessionPersistence
       if (persistence === undefined) throw new RequestError(-32601, 'session/delete unavailable: this composition provides no sessionPersistence service')

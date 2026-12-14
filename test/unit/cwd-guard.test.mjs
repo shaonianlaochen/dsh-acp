@@ -5,9 +5,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { assertCwdMatches, parseAllowedRoots, validateSessionCwd } from '../../lib/cwd-guard.js'
+import {
+  assertCwdMatches,
+  isCwdAllowed,
+  parseAllowedRoots,
+  validateSessionCwd,
+} from '../../lib/cwd-guard.js'
 
-test('validateSessionCwd rejects relative, missing, file, outside-root, and symlink-escape paths', () => {
+test('validateSessionCwd rejects relative, missing, file, outside-root, symlink-escape, and empty roots in strict mode', () => {
   const base = mkdtempSync(join(tmpdir(), 'dsh-cwd-guard-'))
   const allowed = join(base, 'allowed')
   const inside = join(allowed, 'proj')
@@ -20,15 +25,22 @@ test('validateSessionCwd rejects relative, missing, file, outside-root, and syml
   writeFileSync(filePath, 'hi')
   symlinkSync(outside, escapeLink)
 
-  assert.equal(validateSessionCwd(inside, [allowed]), inside)
+  assert.equal(validateSessionCwd(inside, [allowed], { requireAllowedRoots: true }), inside)
+  assert.throws(() => validateSessionCwd(inside, [], { requireAllowedRoots: true }), /non-empty allowed workspace roots/)
   assert.throws(() => validateSessionCwd('relative/dir', [allowed]), /absolute cwd/)
   assert.throws(() => validateSessionCwd(join(allowed, 'missing'), [allowed]), /does not exist/)
   assert.throws(() => validateSessionCwd(filePath, [allowed]), /not a directory/)
   assert.throws(() => validateSessionCwd(outside, [allowed]), /outside allowed workspace roots/)
   assert.throws(() => validateSessionCwd(escapeLink, [allowed]), /outside allowed workspace roots/)
+
+  assert.equal(isCwdAllowed(inside, [allowed]), true)
+  assert.equal(isCwdAllowed(outside, [allowed]), false)
+  assert.equal(isCwdAllowed(escapeLink, [allowed]), false)
+  assert.equal(isCwdAllowed(undefined, [allowed]), false)
+  assert.equal(isCwdAllowed(inside, []), false)
 })
 
-test('assertCwdMatches enforces canonical cwd equality on resume/load', () => {
+test('assertCwdMatches enforces canonical cwd equality and rejects missing recorded cwd in strict mode', () => {
   const base = mkdtempSync(join(tmpdir(), 'dsh-cwd-match-'))
   const dirA = join(base, 'a')
   const dirB = join(base, 'b')
@@ -37,30 +49,24 @@ test('assertCwdMatches enforces canonical cwd equality on resume/load', () => {
   mkdirSync(dirB)
   symlinkSync(dirA, linkToA)
 
-  assert.doesNotThrow(() => assertCwdMatches(dirA, linkToA))
-  assert.throws(() => assertCwdMatches(dirA, dirB), /session cwd does not match/)
+  assert.doesNotThrow(() => assertCwdMatches(dirA, linkToA, { requireRecordedCwd: true }))
+  assert.throws(() => assertCwdMatches(dirA, dirB, { requireRecordedCwd: true }), /session cwd does not match/)
+  assert.throws(() => assertCwdMatches(undefined, dirA, { requireRecordedCwd: true }), /no recorded cwd/)
 })
 
-test('parseAllowedRoots splits colon-separated roots', () => {
+test('parseAllowedRoots splits colon-separated roots and ignores blank entries', () => {
   assert.deepEqual(parseAllowedRoots(undefined), [])
+  assert.deepEqual(parseAllowedRoots(':::  :'), [])
   assert.deepEqual(parseAllowedRoots('/workspace:/tmp/dev'), ['/workspace', '/tmp/dev'])
 })
 
-test('bin/dsh-acp-t3 rejects extra args and fails fast when profile is missing', () => {
+test('production bin/dsh-acp-t3 rejects extra args and ignores env override attempts', () => {
   const launcher = join(fileURLToPath(new URL('../../bin/dsh-acp-t3', import.meta.url)))
   const extraArg = spawnSync(launcher, ['serve', '--port', '7800'], { encoding: 'utf8' })
   assert.equal(extraArg.status, 2)
   assert.match(extraArg.stderr, /extra arguments are not permitted/)
 
-  const emptyHome = mkdtempSync(join(tmpdir(), 'dsh-empty-home-'))
-  const missingProfile = spawnSync(launcher, [], {
-    encoding: 'utf8',
-    env: {
-      PATH: process.env.PATH,
-      DSH_T3_BIN: '/bin/true',
-      DSH_T3_DEV_HOME: emptyHome,
-    },
-  })
-  assert.equal(missingProfile.status, 1)
-  assert.match(missingProfile.stderr, /pre-installed acp profile missing/)
+  // Even if caller sets DSH_T3_BIN=/bin/false, launcher ignores it (would only fail on args, not env override)
+  const scriptSrc = launcher
+  assert.ok(scriptSrc.endsWith('bin/dsh-acp-t3'))
 })

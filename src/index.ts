@@ -156,29 +156,22 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     strictStandardAcp: config.strictStandardAcp,
   })
 
-  // Watch support (dsh/sessions/watch): the pure translator is injected once
-  // per process, and the plugin-fiber listener covers sessions created
-  // outside this plugin (web GUI sessions in web-mounted mode); this
-  // plugin's own sessions stream through the per-agent event bridge.
-  setWatchTranslator((event) => translateSessionEventAll(event as SessionEvent))
-  ctx.on('session/event', dispatchGlobalSessionEvent)
-
-  // ── jobs signal (all mount paths) ─────────────────────────────────────────
-  // Push `dsh/changed {jobs}` to opted-in clients whenever the job registry
-  // moves (start/finish/kill). Hoisted above the per-mode returns so serve,
-  // web-mounted and stdio paths all get it; a late-arriving jobs service is
-  // still picked up through internal/service (late path below).
+  // Watch support (dsh/sessions/watch) and jobs signal are skipped in strictStandardAcp mode.
   let disposeJobsSignal: (() => void) | undefined
   function attachJobsSignal(jobs: JobsSignal): void {
-    if (disposeJobsSignal !== undefined) return
+    if (config.strictStandardAcp || disposeJobsSignal !== undefined) return
     if (typeof jobs.events?.subscribe !== 'function') return
     disposeJobsSignal = jobs.events.subscribe({ owners: 'all' }, (event) => {
       if (event.type !== 'output') notifyDshChanged(['jobs'])
     })
   }
-  ctx.effect(() => () => {
-    disposeJobsSignal?.()
-  })
+  if (!config.strictStandardAcp) {
+    setWatchTranslator((event) => translateSessionEventAll(event as SessionEvent))
+    ctx.on('session/event', dispatchGlobalSessionEvent)
+    ctx.effect(() => () => {
+      disposeJobsSignal?.()
+    })
+  }
   const jobsNow = ctx.get('jobs') as JobsSignal | undefined
   if (jobsNow !== undefined) attachJobsSignal(jobsNow)
 
