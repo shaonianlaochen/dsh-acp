@@ -42,6 +42,7 @@
   "files": [
     "lib",
     "bin",
+    "profiles",
     "locale",
     "icon.svg",
     "cordis.patch.yml",
@@ -57,6 +58,7 @@
     "clean": "rm -rf lib",
     "test": "npm run build && node --test \"test/unit/*.test.mjs\"",
     "test:e2e": "node test/e2e/e2e.test.mjs && node test/e2e/run-cli.test.mjs && node test/e2e/serve.test.mjs && node test/e2e/webacp.test.mjs && node test/e2e/web-bare.test.mjs",
+    "test:e2e:t3": "npm run build && node test/e2e/t3-stdio.test.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "prepublishOnly": "npm run clean && npm run build",
     "prepare": "npm run build"

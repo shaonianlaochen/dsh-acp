@@ -32,6 +32,7 @@ import {
   buildReasoningOption,
   type ProviderCatalog,
 } from './config-options.js'
+import { assertCwdMatches } from './cwd-guard.js'
 
 /** The slice of the plugin deps the entry machinery needs. */
 export interface EntryDeps {
@@ -254,11 +255,14 @@ export async function openEntry(
 ): Promise<{ entry: AcpSessionEntry; outcome: OpenOutcome }> {
   const existing = deps.table.get(sessionId)
   if (existing !== undefined) {
+    if (options.cwd !== undefined) assertCwdMatches(existing.cwd, options.cwd)
     if (options.rebind === 'always' || existing.client === undefined) existing.client = client
     return { entry: existing, outcome: 'reused' }
   }
   const live = deps.agents.get(SessionId(sessionId))
   if (live !== undefined) {
+    const liveCwd = live.session.header?.cwd as string | undefined
+    if (options.cwd !== undefined) assertCwdMatches(liveCwd, options.cwd)
     const entry = newEntry(sessionId, options.cwd ?? '/', client)
     adoptLiveAgent(deps, entry, live)
     deps.log(`adopted live session ${sessionId} (owned elsewhere; attach only)`)
@@ -267,6 +271,14 @@ export async function openEntry(
   await requirePersistedSession(deps, sessionId)
   const entry = newEntry(sessionId, options.cwd ?? '/', client)
   await createOrResumeEntry(deps, entry, { kind: 'resume', resumeSessionId: sessionId })
+  if (options.cwd !== undefined) {
+    try {
+      assertCwdMatches(entry.cwd, options.cwd)
+    } catch (error) {
+      await releaseEntry(deps, entry, { cancel: false }).catch(() => undefined)
+      throw error
+    }
+  }
   return { entry, outcome: 'resumed' }
 }
 

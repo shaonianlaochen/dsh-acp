@@ -145,7 +145,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     // Resolved per call: the gateway and the controllers behind it arrive
     // with the composition (a web profile mounts many more namespaces than
     // the bare acp profile), and the catalog reports exactly what is live.
-    hostControl: config.hostControl
+    hostControl: config.hostControl && !config.strictStandardAcp
       ? {
           gateway: withOwnerPeer(ctx, () => ctx.get('typertGateway') as GatewayLike | undefined),
           typert: () => ctx.get('typert') as TypertLike | undefined,
@@ -153,6 +153,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           deny: config.hostControlDeny,
         }
       : undefined,
+    strictStandardAcp: config.strictStandardAcp,
   })
 
   // Watch support (dsh/sessions/watch): the pure translator is injected once

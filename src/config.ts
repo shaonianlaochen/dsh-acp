@@ -38,6 +38,11 @@ export interface Config {
   hostControl: boolean
   /** Endpoint patterns the host-control plane refuses: `ns/method`, `ns/*`, or `*`. */
   hostControlDeny: string[]
+  /**
+   * Standard ACP-only mode: disables dsh/* vendor extension handlers and
+   * capability advertisements (recommended for T3 integration).
+   */
+  strictStandardAcp: boolean
 }
 
 export const Config = z.object({
@@ -49,6 +54,7 @@ export const Config = z.object({
   token: z.string().description('bearer token required by the HTTP transport when mounted in a web composition'),
   hostControl: z.boolean().default(true).description('expose dsh/remote/* (every GUI Remote method, as the operator) to ACP clients'),
   hostControlDeny: z.array(z.string()).default([]).description('Remote endpoints refused by dsh/remote/*: "ns/method", "ns/*", or "*"'),
+  strictStandardAcp: z.boolean().default(false).description('disable dsh/* vendor extension handlers and advertisements'),
 })
 
 /** Resolve the effective model selection: the pin, or the profile default. */

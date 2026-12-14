@@ -1,0 +1,29 @@
+# T3 Stage 2B E2E mock overlay: strict standard ACP + approval prompts + deterministic mock-llm.
+- id: agent-default-model
+  config:
+    provider: mock
+    model: mock-1
+
+- id: session-title-llm
+  disabled: true
+
+- id: sandbox-policy
+  config:
+    mode: workspace-write
+    workspaceRoot: !!js process.cwd()
+
+- id: approval
+  config:
+    policy: ask
+
+- id: acp-server
+  config:
+    agentName: dsh-t3
+    hostControl: false
+    offerAlwaysPermissions: false
+    flushOnTurnEnd: true
+    strictStandardAcp: true
+
+- insert:
+    - id: mock-llm
+      name: 'dsh-acp-server/test/mock-llm'

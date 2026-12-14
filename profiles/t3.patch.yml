@@ -1,0 +1,8 @@
+# T3 Stage 2B profile patch: strict standard ACP-only, no hostControl, no permanent permissions.
+- id: acp-server
+  config:
+    agentName: dsh-t3
+    hostControl: false
+    offerAlwaysPermissions: false
+    flushOnTurnEnd: true
+    strictStandardAcp: true

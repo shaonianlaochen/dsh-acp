@@ -134,6 +134,23 @@ async function* scriptFor(options: GenerateOptions): AsyncIterable<StreamChunk> 
     return
   }
 
+  if (lastUserText(options.messages).includes('CALL_ESCALATED_TOOL')) {
+    const id = ToolCallId('mock-escalate-1')
+    const name = 'bash'
+    const args = JSON.stringify({
+      command: 'echo acp-escalated-ok',
+      description: 'e2e escalated echo',
+      sandbox_permissions: 'danger-full-access',
+      justification: 'verify approval bridge',
+    })
+    yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+    yield { type: 'tool-call-delta', index: 0, id, name, argumentsDelta: args }
+    yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name, arguments: args } }
+    yield { type: 'usage', usage: { inputTokens: 20, outputTokens: 8 } }
+    yield { type: 'finish', reason: { kind: 'tool-calls' } }
+    return
+  }
+
   if (lastUserText(options.messages).includes('CALL_TOOL')) {
     const id = ToolCallId('mock-call-1')
     const name = 'bash'

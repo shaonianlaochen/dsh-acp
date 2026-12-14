@@ -46,6 +46,7 @@ import {
   type ReasoningInfo,
 } from './config-options.js'
 import { deletePersistedSession } from './session-delete.js'
+import { parseAllowedRoots, validateSessionCwd } from './cwd-guard.js'
 import {
   advertise,
   configOptionsOf,
@@ -102,6 +103,8 @@ export interface AcpDeps extends EntryDeps {
     readonly serviceAvailable: (name: string) => boolean
     readonly deny: readonly string[]
   }
+  readonly strictStandardAcp?: boolean
+  readonly allowedRoots?: readonly string[]
 }
 
 /** Vendor methods advertised under `agentCapabilities._meta['dsh/extensions']`. */
@@ -116,6 +119,8 @@ const HOST_CONTROL_METHODS = ['dsh/remote/catalog', 'dsh/remote/invoke', 'dsh/re
 /** Build the AgentApp with every handler registered. */
 export function buildAcpApp(deps: AcpDeps): AgentApp {
   const log = deps.log
+  const strictStandardAcp = deps.strictStandardAcp === true
+  const allowedRoots = deps.allowedRoots ?? parseAllowedRoots(process.env.DSH_T3_ALLOWED_ROOTS)
 
   // A closed connection stops receiving updates; its idle sessions are
   // released, running ones when their turn settles (session-entries.ts).
@@ -127,11 +132,13 @@ export function buildAcpApp(deps: AcpDeps): AgentApp {
       // The schema-sanctioned extension point: _meta is an official
       // record<string, unknown> on ClientCapabilities. Standard clients
       // never set it and are never sent dsh/changed notifications.
-      const optedIn = registerExtensionClient(client, params as {
-        clientCapabilities?: { _meta?: Record<string, unknown> }
-      })
+      if (!strictStandardAcp) {
+        const optedIn = registerExtensionClient(client, params as {
+          clientCapabilities?: { _meta?: Record<string, unknown> }
+        })
+        if (optedIn) log('dsh/* extensions enabled for this connection')
+      }
       recordCapabilities(client, params.clientCapabilities as Parameters<typeof recordCapabilities>[1])
-      if (optedIn) log('dsh/* extensions enabled for this connection')
       return {
         protocolVersion: PROTOCOL_VERSION,
         agentInfo: { name: deps.agentName, version: deps.version },
@@ -143,15 +150,18 @@ export function buildAcpApp(deps: AcpDeps): AgentApp {
             embeddedContext: false,
           },
           sessionCapabilities: { close: {}, list: {}, resume: {}, delete: {} },
-          // Discovery for orchestrators: which vendor planes this server
-          // carries. Inert for standard clients (`_meta` is schema-sanctioned).
-          _meta: {
-            [DSH_EXTENSIONS_KEY]: {
-              sessionDiscovery: ['dsh/sessions/list', 'dsh/sessions/search', 'dsh/sessions/read', 'dsh/sessions/resume', 'dsh/sessions/watch', 'dsh/sessions/unwatch'],
-              sessionControl: [...SESSION_CONTROL_METHODS],
-              hostControl: deps.hostControl !== undefined ? [...HOST_CONTROL_METHODS] : [],
-            },
-          },
+          // Discovery for orchestrators: omitted when strictStandardAcp is enabled.
+          ...strictStandardAcp
+            ? {}
+            : {
+                _meta: {
+                  [DSH_EXTENSIONS_KEY]: {
+                    sessionDiscovery: ['dsh/sessions/list', 'dsh/sessions/search', 'dsh/sessions/read', 'dsh/sessions/resume', 'dsh/sessions/watch', 'dsh/sessions/unwatch'],
+                    sessionControl: [...SESSION_CONTROL_METHODS],
+                    hostControl: deps.hostControl !== undefined ? [...HOST_CONTROL_METHODS] : [],
+                  },
+                },
+              },
         },
         authMethods: [],
       }
@@ -161,21 +171,19 @@ export function buildAcpApp(deps: AcpDeps): AgentApp {
     // this mirrors the official dsh-acp behavior: an immediate no-op success.
     .onRequest('authenticate', async () => ({}))
     .onRequest('session/new', async ({ params, client }) => {
-      if (typeof params.cwd !== 'string' || params.cwd.length === 0) {
-        throw new RequestError(-32602, 'session/new requires an absolute cwd')
-      }
-      const entry = newEntry(`acp-${randomUUID()}`, params.cwd, client)
+      const validatedCwd = validateSessionCwd(params.cwd, allowedRoots)
+      const entry = newEntry(`acp-${randomUUID()}`, validatedCwd, client)
       // Orchestrators may fix the answering policy at creation, before the
       // first prompt can ask anything (`_meta['dsh/permissionPolicy']`).
       const meta = (params._meta ?? {}) as Record<string, unknown>
       const policy = meta['dsh/permissionPolicy']
-      if (isPermissionPolicy(policy)) entry.permissionPolicy = policy
+      if (!strictStandardAcp && isPermissionPolicy(policy)) entry.permissionPolicy = policy
       // Web compositions compose agents from presets (agentPresets/list);
       // `_meta['dsh/agentPreset']` picks one, the registry default otherwise.
-      const agentPreset = typeof meta['dsh/agentPreset'] === 'string' ? meta['dsh/agentPreset'] : undefined
+      const agentPreset = !strictStandardAcp && typeof meta['dsh/agentPreset'] === 'string' ? meta['dsh/agentPreset'] : undefined
       const { sessionId: returned } = await createOrResumeEntry(deps, entry, {
         kind: 'create',
-        cwd: params.cwd,
+        cwd: validatedCwd,
         ...agentPreset !== undefined ? { agentPreset } : {},
       })
       advertise(deps, entry)
@@ -287,16 +295,18 @@ export function buildAcpApp(deps: AcpDeps): AgentApp {
       }
     })
     .onRequest('session/resume', async ({ params, client }) => {
+      const validatedCwd = params.cwd !== undefined ? validateSessionCwd(params.cwd, allowedRoots) : undefined
       // Reuse (take over from another connection), adopt (live elsewhere),
       // or resume (persisted only) — "switch to this session" in one call.
-      const { entry, outcome } = await openEntry(deps, params.sessionId, client, { cwd: params.cwd, rebind: 'always' })
+      const { entry, outcome } = await openEntry(deps, params.sessionId, client, { cwd: validatedCwd, rebind: 'always' })
       log(`session/resume ${params.sessionId}: ${outcome}`)
       advertise(deps, entry)
       entry.modeId = planIdOf(deps, entry)
       return { modes: modeStateOf(planIdOf(deps, entry)), configOptions: await configOptionsOf(deps, entry) }
     })
     .onRequest('session/load', async ({ params, client }) => {
-      const { entry, outcome } = await openEntry(deps, params.sessionId, client, { cwd: params.cwd, rebind: 'always' })
+      const validatedCwd = params.cwd !== undefined ? validateSessionCwd(params.cwd, allowedRoots) : undefined
+      const { entry, outcome } = await openEntry(deps, params.sessionId, client, { cwd: validatedCwd, rebind: 'always' })
       log(`session/load ${params.sessionId}: ${outcome}`)
       // Replay the surface transcript as chunks so the client can render
       // history it did not store itself.
@@ -417,27 +427,29 @@ export function buildAcpApp(deps: AcpDeps): AgentApp {
       return {}
     })
 
-  onVendorRequest(built, 'dsh/sessions/resume', async ({ params, client }) => {
-    const target = (params as { sessionId?: unknown }).sessionId
-    if (typeof target !== 'string' || target.length === 0) {
-      throw new RequestError(-32602, 'dsh/sessions/resume requires a sessionId')
+  if (!strictStandardAcp) {
+    onVendorRequest(built, 'dsh/sessions/resume', async ({ params, client }) => {
+      const target = (params as { sessionId?: unknown }).sessionId
+      if (typeof target !== 'string' || target.length === 0) {
+        throw new RequestError(-32602, 'dsh/sessions/resume requires a sessionId')
+      }
+      const { entry, outcome } = await openEntry(deps, target, client, { rebind: 'always' })
+      return { sessionId: entry.sessionId, cwd: entry.cwd, outcome }
+    })
+
+    attachSessionControl(built, deps)
+    if (deps.hostControl !== undefined) {
+      attachHostControl(built, { ...deps.hostControl, log })
     }
-    const { entry, outcome } = await openEntry(deps, target, client, { rebind: 'always' })
-    return { sessionId: entry.sessionId, cwd: entry.cwd, outcome }
-  })
 
-  attachSessionControl(built, deps)
-  if (deps.hostControl !== undefined) {
-    attachHostControl(built, { ...deps.hostControl, log })
+    attachDshExtensions(built, {
+      services: deps.dshServices,
+      openDshSessionIds: () =>
+        new Set(deps.table.list().map((entry) => entry.agent.session.id as string)),
+      entryOf: (sessionId) => deps.table.get(sessionId),
+      log,
+    })
   }
-
-  attachDshExtensions(built, {
-    services: deps.dshServices,
-    openDshSessionIds: () =>
-      new Set(deps.table.list().map((entry) => entry.agent.session.id as string)),
-    entryOf: (sessionId) => deps.table.get(sessionId),
-    log,
-  })
   return built
 }
 

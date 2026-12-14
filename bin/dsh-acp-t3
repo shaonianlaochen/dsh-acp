@@ -1,0 +1,66 @@
+#!/usr/bin/env sh
+# Dedicated stdio-only ACP launcher for T3 Code integration.
+# - Rejects extra CLI args (never permits serve, --patch, --profile, etc.).
+# - Fails fast if the pre-installed acp profile is missing (no 300s runtime bootstrap).
+# - Uses strict env -i whitelist so parent process secrets never leak into dsh.
+set -eu
+
+if [ "$#" -gt 0 ]; then
+  printf '%s\n' "dsh-acp-t3: extra arguments are not permitted (stdio-only launcher)" >&2
+  exit 2
+fi
+
+SELF_PATH="$(readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")"
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$SELF_PATH")" && pwd)"
+REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
+
+DSH_BIN="${DSH_T3_BIN:-/home/t3/.local/dsh-dev/node_modules/.bin/dsh}"
+DEV_HOME="${DSH_T3_DEV_HOME:-/home/t3/.t3/agents/.dsh-dev}"
+T3_PATCH="${DSH_T3_PATCH:-$REPO_ROOT/profiles/t3.patch.yml}"
+ALLOWED_ROOTS="${DSH_T3_ALLOWED_ROOTS:-/workspace}"
+
+if [ ! -x "$DSH_BIN" ]; then
+  printf '%s\n' "dsh-acp-t3: dsh binary not found or not executable: $DSH_BIN" >&2
+  exit 1
+fi
+
+if [ ! -f "$DEV_HOME/profiles/acp/package.json" ]; then
+  printf '%s\n' "dsh-acp-t3: pre-installed acp profile missing under $DEV_HOME (run offline setup first)" >&2
+  exit 1
+fi
+
+if [ ! -f "$T3_PATCH" ]; then
+  printf '%s\n' "dsh-acp-t3: missing T3 profile patch: $T3_PATCH" >&2
+  exit 1
+fi
+
+# Build minimal PATH containing Node runtime and standard utilities
+NODE_DIR="$(dirname -- "$(command -v node)")"
+SAFE_PATH="${NODE_DIR}:/usr/local/bin:/usr/bin:/bin"
+
+# Optional dev-only model credentials stored strictly inside DEV_HOME/dev.env (0600)
+DEV_DEEPSEEK_KEY=""
+if [ -f "$DEV_HOME/dev.env" ]; then
+  # Read only DEEPSEEK_API_KEY without executing arbitrary shell code
+  DEV_DEEPSEEK_KEY="$(sed -n 's/^DEEPSEEK_API_KEY=//p' "$DEV_HOME/dev.env" | head -n 1)"
+fi
+
+exec env -i \
+  PATH="$SAFE_PATH" \
+  HOME="$DEV_HOME" \
+  DSH_HOME="$DEV_HOME" \
+  XDG_CONFIG_HOME="$DEV_HOME/.config" \
+  XDG_CACHE_HOME="$DEV_HOME/.cache" \
+  XDG_DATA_HOME="$DEV_HOME/.local/share" \
+  LANG="${LANG:-C.UTF-8}" \
+  LC_ALL="${LC_ALL:-C.UTF-8}" \
+  TERM="${TERM:-dumb}" \
+  HTTP_PROXY="${HTTP_PROXY:-}" \
+  HTTPS_PROXY="${HTTPS_PROXY:-}" \
+  NO_PROXY="${NO_PROXY:-}" \
+  http_proxy="${http_proxy:-}" \
+  https_proxy="${https_proxy:-}" \
+  no_proxy="${no_proxy:-}" \
+  DSH_T3_ALLOWED_ROOTS="$ALLOWED_ROOTS" \
+  ${DEV_DEEPSEEK_KEY:+DEEPSEEK_API_KEY="$DEV_DEEPSEEK_KEY"} \
+  "$DSH_BIN" --profile acp --patch "$T3_PATCH"
